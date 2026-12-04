@@ -1,0 +1,25 @@
+name: watchdog
+on:
+  schedule: [{cron: "*/30 * * * *"}]
+  workflow_dispatch:
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      QORE_PAT: ${{ secrets.QORE_PAT }}
+      QORE_BOT_TOKEN: ${{ secrets.QORE_BOT_TOKEN }}
+      QORE_OWNER_CHAT_ID: ${{ secrets.QORE_OWNER_CHAT_ID }}
+      QORE_RELAY_URL: ${{ secrets.QORE_RELAY_URL }}
+      QORE_RELAY_SECRET: ${{ secrets.QORE_RELAY_SECRET }}
+      PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
+      GITHUB_OWNER: ${{ github.repository_owner }}
+      PUBLIC_REPO: ${{ github.repository }}
+      QORE_ROOT: /home/runner/qore
+    steps:
+      - run: |
+          mkdir -p "$QORE_ROOT"
+          curl -fsSL -H "Authorization: Bearer $QORE_PAT" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$GITHUB_OWNER/$PRIVATE_REPO_NAME/contents/scripts/git_pull.sh" -o /tmp/git_pull.sh
+          bash /tmp/git_pull.sh
+          cd "$QORE_ROOT/repo" && python3 -m host.watchdog

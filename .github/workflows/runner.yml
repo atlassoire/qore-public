@@ -1,0 +1,50 @@
+name: runner
+on:
+  workflow_dispatch:
+    inputs:
+      role: {description: session or standby, default: session}
+      reason: {description: cold-start or warm-handoff, default: cold-start}
+concurrency:
+  group: qore-${{ inputs.role }}
+  cancel-in-progress: false
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      QORE_PAT: ${{ secrets.QORE_PAT }}
+      QORE_BOT_TOKEN: ${{ secrets.QORE_BOT_TOKEN }}
+      QORE_OWNER_CHAT_ID: ${{ secrets.QORE_OWNER_CHAT_ID }}
+      QORE_RELAY_URL: ${{ secrets.QORE_RELAY_URL }}
+      QORE_RELAY_SECRET: ${{ secrets.QORE_RELAY_SECRET }}
+      PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
+      GITHUB_OWNER: ${{ github.repository_owner }}
+      ROLE: ${{ inputs.role }}
+      ACTIVATION_REASON: ${{ inputs.reason }}
+      QORE_ROOT: /home/runner/qore
+      START_EPOCH: ${{ github.run_started_at }}
+    steps:
+      - uses: jlumbroso/free-disk-space@main
+        with: {tool-cache: false, large-packages: false}
+      - name: bootstrap
+        run: |
+          mkdir -p "$QORE_ROOT"
+          curl -fsSL -H "Authorization: Bearer $QORE_PAT" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$GITHUB_OWNER/$PRIVATE_REPO_NAME/contents/scripts/git_pull.sh" -o /tmp/git_pull.sh
+          bash /tmp/git_pull.sh
+          bash "$QORE_ROOT/repo/scripts/setup_env.sh"
+      - name: standby wait
+        if: ${{ inputs.role == 'standby' }}
+        run: bash "$QORE_ROOT/repo/scripts/standby_wait.sh"
+      - name: activate
+        run: bash "$QORE_ROOT/repo/scripts/activate.sh"
+      - name: sync loop
+        run: bash "$QORE_ROOT/repo/scripts/sync_loop.sh"
+      - name: final save
+        if: always()
+        run: |
+          cd "$QORE_ROOT/repo" && python3 -m qorelib.store save || true
+          bash scripts/git_push.sh || true
+      - name: replacement
+        if: ${{ !cancelled() }}
+        run: cd "$QORE_ROOT/repo" && python3 -m host.self_dispatch session crash-or-end || true

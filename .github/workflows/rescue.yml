@@ -1,0 +1,26 @@
+name: rescue
+on:
+  workflow_dispatch:
+    inputs:
+      cmd: {description: one-off command, required: true}
+      tag: {description: output tag, required: true}
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      QORE_PAT: ${{ secrets.QORE_PAT }}
+      PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
+      GITHUB_OWNER: ${{ github.repository_owner }}
+      CMD: ${{ inputs.cmd }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: run
+        run: |
+          git clone --depth 1 "https://x-access-token:${QORE_PAT}@github.com/${GITHUB_OWNER}/${PRIVATE_REPO_NAME}.git" repo
+          cd repo
+          timeout 600 bash -c "$CMD" > /tmp/out.txt 2>&1 || echo "exit=$?" >> /tmp/out.txt
+          git config user.email rescue@qore.local; git config user.name qore-rescue
+          git checkout -B rescue-out
+          mkdir -p rescue && tail -c 60000 /tmp/out.txt > "rescue/${TAG}.txt"
+          git add rescue && git commit -qm "rescue ${TAG}" && git push -qf origin rescue-out

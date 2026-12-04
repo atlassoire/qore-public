@@ -1,0 +1,36 @@
+name: selftest
+on: {workflow_dispatch: {}}
+env:
+  QORE_PAT: ${{ secrets.QORE_PAT }}
+  PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
+  GITHUB_OWNER: ${{ github.repository_owner }}
+  QORE_ROOT: /home/runner/qore
+jobs:
+  write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs: {marker: "${{ steps.m.outputs.marker }}"}
+    steps:
+      - id: m
+        run: |
+          mkdir -p "$QORE_ROOT"
+          curl -fsSL -H "Authorization: Bearer $QORE_PAT" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$GITHUB_OWNER/$PRIVATE_REPO_NAME/contents/scripts/git_pull.sh" -o /tmp/git_pull.sh
+          bash /tmp/git_pull.sh
+          M=$(date +%s)-$RANDOM
+          mkdir -p "$QORE_ROOT/repo/state/trees/persistent"
+          echo "$M" > "$QORE_ROOT/repo/state/trees/persistent/selftest.marker"
+          cd "$QORE_ROOT/repo" && python3 -m qorelib.store save && bash scripts/git_push.sh
+          echo "marker=$M" >> "$GITHUB_OUTPUT"
+  read:
+    needs: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          mkdir -p "$QORE_ROOT"
+          curl -fsSL -H "Authorization: Bearer $QORE_PAT" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$GITHUB_OWNER/$PRIVATE_REPO_NAME/contents/scripts/git_pull.sh" -o /tmp/git_pull.sh
+          bash /tmp/git_pull.sh
+          cd "$QORE_ROOT/repo" && python3 -m qorelib.store restore
+          test "$(cat state/trees/persistent/selftest.marker)" = "${{ needs.write.outputs.marker }}"
