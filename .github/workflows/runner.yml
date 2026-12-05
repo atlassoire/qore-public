@@ -15,8 +15,6 @@ jobs:
       QORE_PAT: ${{ secrets.QORE_PAT }}
       QORE_BOT_TOKEN: ${{ secrets.QORE_BOT_TOKEN }}
       QORE_OWNER_CHAT_ID: ${{ secrets.QORE_OWNER_CHAT_ID }}
-      QORE_RELAY_URL: ${{ secrets.QORE_RELAY_URL }}
-      QORE_RELAY_SECRET: ${{ secrets.QORE_RELAY_SECRET }}
       PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
       GITHUB_OWNER: ${{ github.repository_owner }}
       ROLE: ${{ inputs.role }}
@@ -38,6 +36,9 @@ jobs:
       - name: standby wait
         if: ${{ inputs.role == 'standby' }}
         run: bash "$QORE_ROOT/repo/scripts/standby_wait.sh"
+      - name: refresh state
+        if: ${{ inputs.role == 'standby' }}
+        run: bash "$QORE_ROOT/repo/scripts/refresh_state.sh"
       - name: activate
         run: bash "$QORE_ROOT/repo/scripts/activate.sh"
       - name: sync loop
@@ -47,6 +48,8 @@ jobs:
         run: |
           cd "$QORE_ROOT/repo" && python3 -m qorelib.store save || true
           bash scripts/git_push.sh || true
+          pkill -f "agent.agent" || true
+          pkill -f "agent.warden" || true
       - name: replacement
         if: ${{ !cancelled() }}
         run: cd "$QORE_ROOT/repo" && python3 -m host.self_dispatch session crash-or-end || true
