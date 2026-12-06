@@ -53,6 +53,10 @@ jobs:
       - name: activate
         if: ${{ env.QORE_ABORT != '1' }}
         run: bash "$QORE_ROOT/repo/scripts/activate.sh"
+      - name: tunnel
+        if: ${{ env.QORE_ABORT != '1' }}
+        continue-on-error: true
+        run: bash "$QORE_ROOT/repo/scripts/tunnel_step.sh"
       - name: sync loop
         if: ${{ env.QORE_ABORT != '1' }}
         run: bash "$QORE_ROOT/repo/scripts/sync_loop.sh"
