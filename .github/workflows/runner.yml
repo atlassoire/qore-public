@@ -7,19 +7,30 @@ on:
 concurrency:
   group: qore-${{ inputs.role }}
   cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write
 jobs:
   host:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      QORE_PAT: ${{ secrets.QORE_PAT }}
+      QORE_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
       QORE_BOT_TOKEN: ${{ secrets.QORE_BOT_TOKEN }}
       QORE_OWNER_CHAT_ID: ${{ secrets.QORE_OWNER_CHAT_ID }}
-      PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
-      GITHUB_OWNER: ${{ github.repository_owner }}
+      PRIVATE_REPO_NAME: ${{ vars.VAULT_REPO || vars.PRIVATE_REPO_NAME }}
+      GITHUB_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      VAULT_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      VAULT_REPO: ${{ vars.VAULT_REPO || vars.PRIVATE_REPO_NAME }}
+      VAULT_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
+      GH_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      SHIM_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
+      GH_JOB_TOKEN: ${{ github.token }}
+      WORKER_REPO: ${{ github.repository }}
       ROLE: ${{ inputs.role }}
       ACTIVATION_REASON: ${{ inputs.reason }}
       QORE_ROOT: /home/runner/qore
+      SHIM_ROOT: /home/runner/qore/store
       START_EPOCH: ${{ github.run_started_at }}
     steps:
       - uses: jlumbroso/free-disk-space@main
@@ -37,19 +48,26 @@ jobs:
         if: ${{ inputs.role == 'standby' }}
         run: bash "$QORE_ROOT/repo/scripts/standby_wait.sh"
       - name: refresh state
-        if: ${{ inputs.role == 'standby' }}
+        if: ${{ inputs.role == 'standby' && env.QORE_ABORT != '1' }}
         run: bash "$QORE_ROOT/repo/scripts/refresh_state.sh"
       - name: activate
+        if: ${{ env.QORE_ABORT != '1' }}
         run: bash "$QORE_ROOT/repo/scripts/activate.sh"
       - name: sync loop
+        if: ${{ env.QORE_ABORT != '1' }}
         run: bash "$QORE_ROOT/repo/scripts/sync_loop.sh"
       - name: final save
-        if: always()
+        if: ${{ always() && env.QORE_ABORT != '1' }}
         run: |
-          cd "$QORE_ROOT/repo" && python3 -m qorelib.store save || true
+          cd "$QORE_ROOT/repo" && export PYTHONPATH="$PWD"
+          if [ ! -f /tmp/qore_finished.flag ]; then
+            pkill -f "agent.agent" || true
+            pkill -f "agent.warden" || true
+            timeout 1500 python3 scripts/store_sync.py save --final || true
+          fi
           bash scripts/git_push.sh || true
           pkill -f "agent.agent" || true
           pkill -f "agent.warden" || true
       - name: replacement
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.QORE_ABORT != '1' }}
         run: cd "$QORE_ROOT/repo" && python3 -m host.self_dispatch session crash-or-end || true

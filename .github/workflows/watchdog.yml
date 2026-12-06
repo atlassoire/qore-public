@@ -1,17 +1,26 @@
 name: watchdog
 on:
-  schedule: [{cron: "*/30 * * * *"}]
   workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
 jobs:
   watch:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      QORE_PAT: ${{ secrets.QORE_PAT }}
+      QORE_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
       QORE_BOT_TOKEN: ${{ secrets.QORE_BOT_TOKEN }}
       QORE_OWNER_CHAT_ID: ${{ secrets.QORE_OWNER_CHAT_ID }}
-      PRIVATE_REPO_NAME: ${{ vars.PRIVATE_REPO_NAME }}
-      GITHUB_OWNER: ${{ github.repository_owner }}
+      PRIVATE_REPO_NAME: ${{ vars.VAULT_REPO || vars.PRIVATE_REPO_NAME }}
+      GITHUB_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      VAULT_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      VAULT_REPO: ${{ vars.VAULT_REPO || vars.PRIVATE_REPO_NAME }}
+      VAULT_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
+      GH_OWNER: ${{ vars.VAULT_OWNER || github.repository_owner }}
+      SHIM_PAT: ${{ secrets.VAULT_PAT || secrets.QORE_PAT }}
+      GH_JOB_TOKEN: ${{ github.token }}
+      WORKER_REPO: ${{ github.repository }}
       PUBLIC_REPO: ${{ github.repository }}
       QORE_ROOT: /home/runner/qore
     steps:
