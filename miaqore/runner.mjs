@@ -1,11 +1,13 @@
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 
 const { MQ_URL, MQ_TOKEN, GH_TOKEN, GITHUB_REPOSITORY, GITHUB_REF_NAME, ROLE = "a" } = process.env;
 const gha = !!process.env.GITHUB_ACTIONS;
 const run = process.env.GITHUB_RUN_ID || "vps-" + process.pid;
 const born = Date.now();
-const procs = new Map();
+const procs = new Map(), dying = new Map();
+let sig = "";
 let lastOk = Date.now(), hopped = false, busy = false;
 
 const call = (path, body) => fetch(MQ_URL + "/api/runner/" + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + MQ_TOKEN }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000) });
@@ -15,12 +17,26 @@ function stop(id) {
   const p = procs.get(id);
   if (!p) return;
   procs.delete(id);
-  try { process.kill(-p.child.pid, "SIGTERM"); } catch {}
+  const { child } = p, signal = (s) => { try { process.kill(-child.pid, s); } catch {} };
+  if (child.exitCode === null && child.signalCode === null) dying.set(id, new Promise((done) => {
+    const force = setTimeout(() => signal("SIGKILL"), 2000);
+    child.once("exit", () => { clearTimeout(force); signal("SIGKILL"); done(); });
+  }));
+  signal("SIGTERM");
   p.tunnel?.kill();
 }
 
+let fetching = null;
+function cloudflared() {
+  if (fs.existsSync("cloudflared")) return Promise.resolve();
+  return fetching || (fetching = new Promise((ok, no) => {
+    spawn("bash", ["-c", "curl -fsSL --retry 5 -o cloudflared.part https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x cloudflared.part && mv cloudflared.part cloudflared"], { stdio: "inherit" })
+      .on("error", no).on("exit", (code) => { fetching = null; code ? no(new Error("cloudflared download failed")) : ok(); });
+  }));
+}
+
 async function tunnel(x) {
-  if (!fs.existsSync("cloudflared")) execFileSync("bash", ["-c", "curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x cloudflared"]);
+  await cloudflared();
   const t = spawn("./cloudflared", ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:" + x.port]);
   t.stderr.on("data", (d) => {
     const m = String(d).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
@@ -30,6 +46,8 @@ async function tunnel(x) {
 }
 
 async function start(x) {
+  await dying.get(x.id);
+  dying.delete(x.id);
   const dir = "work/" + x.id + "/" + x.version;
   if (!fs.existsSync(dir)) {
     const r = await call("version/" + x.version);
@@ -43,12 +61,13 @@ async function start(x) {
   }
   if (!fs.existsSync(dir + "/start.sh")) return log(x.id, "No start.sh at the top of the zip");
   const child = spawn("bash", ["start.sh"], { cwd: dir, detached: true, env: { PATH: process.env.PATH, HOME: home, PORT: String(x.port), ...x.secrets } });
+  log(x.id, "Started");
   const clean = (t) => Object.values(x.secrets).reduce((s, v) => s.split(v).join("***"), t);
   let buf = "";
   const take = (d) => { buf = (buf + d).slice(-4000); };
   child.stdout.on("data", take);
   child.stderr.on("data", take);
-  const flush = setInterval(() => { if (buf) { log(x.id, clean(buf)); buf = ""; } }, 10000);
+  const flush = setInterval(() => { if (buf) { log(x.id, clean(buf)); buf = ""; } }, 2000);
   const entry = { child, version: x.version, dead: 0 };
   child.on("exit", (code) => { clearInterval(flush); entry.dead = Date.now(); log(x.id, clean(buf) + " exited " + code); });
   procs.set(x.id, entry);
@@ -61,6 +80,8 @@ process.chdir(root);
 let store = null, saver = null;
 const py = (args) => spawn("python3", [sroot + "/code/scripts/store_sync.py", ...args], { env: store, stdio: ["ignore", fs.openSync(sroot + "/store.log", "a"), fs.openSync(sroot + "/store.log", "a")] });
 const wait = (p) => new Promise((ok) => p.on("close", ok).on("error", () => ok(1)));
+
+let ready = false, publish = () => {};
 
 async function openStore() {
   const d = await (await call("store")).json();
@@ -84,30 +105,38 @@ async function closeStore() {
   console.log("Final save exit code " + (await wait(py(["save", "--final"]))));
 }
 
+async function leave() {
+  const pids = [...procs.values()].map((p) => p.child.pid);
+  [...procs.keys()].forEach(stop);
+  await new Promise((r) => setTimeout(r, 3000));
+  pids.forEach((p) => { try { process.kill(-p, "SIGKILL"); } catch {} });
+  shells.forEach((s) => { try { process.kill(-s.pid, "SIGKILL"); } catch {} });
+  await closeStore();
+  await call("beat", { run, release: true }).catch(() => {});
+  process.exit(0);
+}
+
 async function tick() {
   const mins = (Date.now() - born) / 60000;
   if (gha && mins > 300 && !hopped) {
     const r = await fetch("https://api.github.com/repos/" + GITHUB_REPOSITORY + "/actions/workflows/miaqore.yml/dispatches", { method: "POST", headers: { Authorization: "Bearer " + GH_TOKEN, "User-Agent": "miaqore" }, body: JSON.stringify({ ref: GITHUB_REF_NAME, inputs: { role: ROLE === "a" ? "b" : "a" } }) }).catch(() => null);
     hopped = !!r && r.ok;
   }
-  if (gha && mins > 330) {
-    const pids = [...procs.values()].map((p) => p.child.pid);
-    [...procs.keys()].forEach(stop);
-    await new Promise((r) => setTimeout(r, 10000));
-    pids.forEach((p) => { try { process.kill(-p, "SIGKILL"); } catch {} });
-    shells.forEach((s) => { try { process.kill(-s.pid, "SIGKILL"); } catch {} });
-    await closeStore();
-    await call("beat", { run, release: true }).catch(() => {});
-    process.exit(0);
-  }
+  if (gha && mins > 330) await leave();
   try {
-    const r = await call("beat", { run });
+    const r = await call("beat", { run, waiting: !live && !ready });
     if (!r.ok) throw new Error();
     const d = await r.json();
     lastOk = Date.now();
+    sig = d.sig || "";
+    live = !!d.active;
+    publish();
+    if (!ready) return;
+    if (gha && hopped && d.handover) await leave();
     const want = new Map((d.active ? d.projects : []).map((x) => [x.id, x]));
     for (const [id, p] of procs) if (!want.has(id) || want.get(id).version !== p.version || (p.dead && Date.now() - p.dead > 60000)) stop(id);
     latest = want;
+    for (const [id, x] of want) { if (revs.has(id) && revs.get(id) !== x.rev) stop(id); revs.set(id, x.rev); }
     for (const x of want.values()) if (!procs.has(x.id) && !starting.has(x.id)) { starting.add(x.id); start(x).catch(() => {}).finally(() => starting.delete(x.id)); }
     if (d.shell) fast = Date.now() + 300000;
   } catch {
@@ -116,8 +145,8 @@ async function tick() {
 }
 
 const shells = new Map();
-let fast = 0, running = false, latest = new Map();
-const starting = new Set();
+let live = false, fast = 0, running = false, latest = new Map();
+const starting = new Set(), revs = new Map();
 
 async function command() {
   const d = await (await call("shell")).json();
@@ -144,8 +173,137 @@ async function command() {
   await call("shell", { seq: d.next.seq, out: out.replace(/__MQ(\d+) (.*)\n/, "[exit $1] $2") });
 }
 
-await openStore();
 
 setInterval(async () => { if (running || Date.now() > fast || Date.now() - lastOk > 40000) return; running = true; await command().catch(() => {}); running = false; }, 3000);
 
-setInterval(async () => { if (busy) return; busy = true; await tick().catch(() => {}); busy = false; }, 15000);
+const MARK = "/tmp/miaqore-restoring";
+fs.writeFileSync(MARK, "");
+
+const beat = async () => { if (busy) return; busy = true; await tick().catch(() => {}); busy = false; };
+const TERM_PY = String.raw`
+import base64,fcntl,hashlib,json,os,pty,signal,socketserver,struct,subprocess,termios,threading
+KEY=os.environ.pop("TERM_KEY");S={};L=threading.Lock()
+def frame(c,d,op=2):
+    n=len(d)
+    h=bytes([128|op,n]) if n<126 else bytes([128|op,126])+struct.pack(">H",n) if n<65536 else bytes([128|op,127])+struct.pack(">Q",n)
+    c.sendall(h+d)
+class Shell:
+    def __init__(s,i):
+        s.m,t=pty.openpty();s.buf=b"";s.cs=[];s.l=threading.Lock()
+        if os.path.exists("/tmp/miaqore-restoring"):s.buf=b"restoring files...\r\n"
+        s.p=subprocess.Popen(["bash","-l"],stdin=t,stdout=t,stderr=t,cwd=os.environ["HOME"],env=dict(os.environ,TERM="xterm-256color"),start_new_session=True,preexec_fn=lambda:fcntl.ioctl(0,termios.TIOCSCTTY,0))
+        os.close(t);threading.Thread(target=s.pump,args=(i,),daemon=True).start()
+    def pump(s,i):
+        while True:
+            try:d=os.read(s.m,4096)
+            except OSError:d=b""
+            if not d:break
+            with s.l:
+                s.buf=(s.buf+d)[-200000:]
+                for c in list(s.cs):
+                    try:frame(c,d)
+                    except OSError:s.cs.remove(c)
+        with L:S.pop(i,None)
+        for c in s.cs:
+            try:frame(c,b"",8);c.shutdown(2)
+            except OSError:pass
+class H(socketserver.StreamRequestHandler):
+    def handle(s):
+        path=(s.rfile.readline().split()+[b"",b""])[1].decode("latin1");h={}
+        while True:
+            x=s.rfile.readline().strip()
+            if not x:break
+            k,_,v=x.decode("latin1").partition(":");h[k.lower()]=v.strip()
+        k=h.get("sec-websocket-key")
+        if not k:return s.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        q=path.strip("/").split("/")
+        if len(q)!=2 or q[0]!=KEY:return s.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        a=base64.b64encode(hashlib.sha1((k+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        c=s.connection
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+a+b"\r\n\r\n")
+        with L:sh=S.get(q[1]) or S.setdefault(q[1],Shell(q[1]))
+        with sh.l:
+            if sh.buf:frame(c,sh.buf)
+            sh.cs.append(c)
+        msg=b""
+        try:
+            while True:
+                b=s.rfile.read(2)
+                if len(b)<2:break
+                op,n=b[0]&15,b[1]&127
+                if n>125:n=int.from_bytes(s.rfile.read(2 if n==126 else 8),"big")
+                if n>1000000 or op==8:break
+                m=s.rfile.read(4);d=bytes(v^m[i%4] for i,v in enumerate(s.rfile.read(n)))
+                if op==9:
+                    with sh.l:frame(c,d,10)
+                if op>2:continue
+                msg+=d
+                if not b[0]&128:continue
+                j,msg=json.loads(msg),b""
+                if "i" in j:
+                    v=j["i"].encode()
+                    while v:v=v[os.write(sh.m,v):]
+                if "r" in j:fcntl.ioctl(sh.m,termios.TIOCSWINSZ,struct.pack("HHHH",j["r"][1],j["r"][0],0,0))
+                if "x" in j:os.killpg(sh.p.pid,signal.SIGKILL)
+        except (OSError,ValueError):pass
+        finally:
+            with sh.l:
+                if c in sh.cs:sh.cs.remove(c)
+class V(socketserver.ThreadingTCPServer):
+    allow_reuse_address=True;daemon_threads=True
+V(("127.0.0.1",7681),H).serve_forever()
+`;
+
+const TERM_KEY = randomBytes(24).toString("hex");
+async function openTerminal() {
+  fs.writeFileSync("/tmp/miaqore-term.py", TERM_PY);
+  const server = spawn("python3", ["/tmp/miaqore-term.py"], { env: { PATH: process.env.PATH, HOME: home, TERM_KEY }, stdio: ["ignore", "inherit", "inherit"] });
+  let t = null, address = "", sent = false, sending = false;
+  try {
+    await new Promise((ok, no) => {
+      server.on("error", no).on("exit", () => no(new Error("terminal server stopped")));
+      cloudflared().then(() => {
+        t = spawn("./cloudflared", ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7681"]);
+        t.on("error", no).on("exit", () => no(new Error("tunnel stopped")));
+        t.stderr.on("data", (d) => {
+          const m = String(d).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+          if (m) { address = m[0]; publish(); }
+        });
+      }).catch(no);
+      publish = async () => {
+        if (!address || !live || sent || sending) return;
+        sending = true;
+        const up = await fetch(address, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
+        if (up) sent = await call("term", { url: address, key: TERM_KEY, run }).then((r) => r.ok).catch(() => false);
+        sending = false;
+        if (!sent) setTimeout(publish, 1000);
+      };
+    });
+  } finally {
+    publish = () => {};
+    server.kill();
+    t?.kill();
+  }
+}
+
+function startTerminal() { openTerminal().catch((e) => { console.log("Terminal unavailable: " + e.message); setTimeout(startTerminal, 10000); }); }
+startTerminal();
+setInterval(beat, 15000);
+for (;;) {
+  await beat();
+  if (live) break;
+  await new Promise((ok) => setTimeout(ok, 2000));
+}
+await openStore();
+fs.rmSync(MARK, { force: true });
+ready = true;
+beat();
+
+// The server holds this request open and answers as soon as something changes.
+(async () => {
+  for (;;) {
+    const d = sig ? await call("wait?sig=" + encodeURIComponent(sig)).then((x) => x.json()).catch(() => null) : null;
+    if (d && d.changed) await beat();
+    if (!d || d.changed) await new Promise((ok) => setTimeout(ok, 1000));
+  }
+})();
