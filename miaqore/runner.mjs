@@ -81,7 +81,7 @@ let store = null, saver = null;
 const py = (args) => spawn("python3", [sroot + "/code/scripts/store_sync.py", ...args], { env: store, stdio: ["ignore", fs.openSync(sroot + "/store.log", "a"), fs.openSync(sroot + "/store.log", "a")] });
 const wait = (p) => new Promise((ok) => p.on("close", ok).on("error", () => ok(1)));
 
-let ready = false, publish = () => {};
+let ready = false, publish = () => {}, resend = () => {};
 
 async function openStore() {
   const d = await (await call("store")).json();
@@ -130,7 +130,7 @@ async function tick() {
     lastOk = Date.now();
     sig = d.sig || "";
     live = !!d.active;
-    publish();
+    if (live && d.term === false) resend(); else publish();
     if (!ready) return;
     if (gha && hopped && d.handover) await leave();
     const want = new Map((d.active ? d.projects : []).map((x) => [x.id, x]));
@@ -258,29 +258,42 @@ const TERM_KEY = randomBytes(24).toString("hex");
 async function openTerminal() {
   fs.writeFileSync("/tmp/miaqore-term.py", TERM_PY);
   const server = spawn("python3", ["/tmp/miaqore-term.py"], { env: { PATH: process.env.PATH, HOME: home, TERM_KEY }, stdio: ["ignore", "inherit", "inherit"] });
-  let t = null, address = "", sent = false, sending = false;
+  let t = null, address = "", up = false, sent = false, sending = false, watch = null;
   try {
     await new Promise((ok, no) => {
       server.on("error", no).on("exit", () => no(new Error("terminal server stopped")));
       cloudflared().then(() => {
         t = spawn("./cloudflared", ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7681"]);
         t.on("error", no).on("exit", () => no(new Error("tunnel stopped")));
+        let seen = "";
         t.stderr.on("data", (d) => {
-          const m = String(d).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
-          if (m) { address = m[0]; publish(); }
+          seen = (seen + d).slice(-8000);
+          const m = seen.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
+          if (m && !address) { address = m[0]; setTimeout(go, 15000); }
+          if (address && !up && /Registered tunnel connection/.test(seen)) setTimeout(go, 4000);
         });
       }).catch(no);
+      // Never look the new name up before it exists: resolvers remember a miss for many minutes.
+      const go = () => { if (up) return; up = true; console.log("Terminal tunnel is up"); publish(); };
       publish = async () => {
-        if (!address || !live || sent || sending) return;
+        if (!up || !live || sent || sending) return;
         sending = true;
-        const up = await fetch(address, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
-        if (up) sent = await call("term", { url: address, key: TERM_KEY, run }).then((r) => r.ok).catch(() => false);
+        sent = await call("term", { url: address, key: TERM_KEY, run }).then((r) => r.ok).catch(() => false);
         sending = false;
-        if (!sent) setTimeout(publish, 1000);
+        if (!sent) setTimeout(publish, 2000);
       };
+      resend = () => { sent = false; publish(); };
+      // Replace a tunnel that answered before and has stopped answering.
+      let good = false, bad = 0;
+      watch = setInterval(async () => {
+        if (!up) return;
+        const fine = await fetch(address, { signal: AbortSignal.timeout(8000) }).then((r) => r.ok).catch(() => false);
+        if (fine) { good = true; bad = 0; } else if (good && ++bad >= 3) no(new Error("tunnel stopped answering"));
+      }, 60000);
     });
   } finally {
-    publish = () => {};
+    publish = resend = () => {};
+    clearInterval(watch);
     server.kill();
     t?.kill();
   }
