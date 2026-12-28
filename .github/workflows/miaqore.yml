@@ -1,0 +1,31 @@
+name: miaqore
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        default: a
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: miaqore-${{ inputs.role }}
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node miaqore/runner.mjs
+        env:
+          MQ_URL: ${{ secrets.MQ_URL }}
+          MQ_TOKEN: ${{ secrets.MQ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          ROLE: ${{ inputs.role }}
+      - if: failure()
+        run: sleep 60 && gh workflow run miaqore.yml -f role=${{ inputs.role }}
+        env:
+          GH_TOKEN: ${{ github.token }}
