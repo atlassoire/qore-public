@@ -13,10 +13,11 @@ let lastOk = Date.now(), hopped = false, busy = false;
 const call = (path, body) => fetch(MQ_URL + "/api/runner/" + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + MQ_TOKEN }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000) });
 const log = (project, line) => call("log", { project, line: line.slice(0, 1000) }).catch(() => {});
 
-function stop(id) {
+function stop(id, why) {
   const p = procs.get(id);
   if (!p) return;
   procs.delete(id);
+  log(id, "Stopping: " + why);
   const { child } = p, signal = (s) => { try { process.kill(-child.pid, s); } catch {} };
   if (child.exitCode === null && child.signalCode === null) dying.set(id, new Promise((done) => {
     const force = setTimeout(() => signal("SIGKILL"), 2000);
@@ -107,7 +108,7 @@ async function closeStore() {
 
 async function leave() {
   const pids = [...procs.values()].map((p) => p.child.pid);
-  [...procs.keys()].forEach(stop);
+  [...procs.keys()].forEach((id) => stop(id, "runner leaving"));
   await new Promise((r) => setTimeout(r, 3000));
   pids.forEach((p) => { try { process.kill(-p, "SIGKILL"); } catch {} });
   shells.forEach((s) => { try { process.kill(-s.pid, "SIGKILL"); } catch {} });
@@ -134,13 +135,16 @@ async function tick() {
     if (!ready) return;
     if (gha && hopped && d.handover) await leave();
     const want = new Map((d.active ? d.projects : []).map((x) => [x.id, x]));
-    for (const [id, p] of procs) if (!want.has(id) || want.get(id).version !== p.version || (p.dead && Date.now() - p.dead > 60000)) stop(id);
+    for (const [id, p] of procs) {
+      const why = !d.active ? "host lease not held" : !want.has(id) ? "project no longer listed" : want.get(id).version !== p.version ? "version changed" : p.dead && Date.now() - p.dead > 60000 ? "process exited over 60 s ago" : "";
+      if (why) stop(id, why);
+    }
     latest = want;
-    for (const [id, x] of want) { if (revs.has(id) && revs.get(id) !== x.rev) stop(id); revs.set(id, x.rev); }
+    for (const [id, x] of want) { if (revs.has(id) && revs.get(id) !== x.rev) stop(id, "restart requested"); revs.set(id, x.rev); }
     for (const x of want.values()) if (!procs.has(x.id) && !starting.has(x.id)) { starting.add(x.id); start(x).catch(() => {}).finally(() => starting.delete(x.id)); }
     if (d.shell) fast = Date.now() + 300000;
   } catch {
-    if (Date.now() - lastOk > 40000) [...procs.keys()].forEach(stop);
+    if (Date.now() - lastOk > 40000) [...procs.keys()].forEach((id) => stop(id, "no heartbeat for 40 s"));
   }
 }
 
