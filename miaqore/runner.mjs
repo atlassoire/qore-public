@@ -6,7 +6,7 @@ const { MQ_URL, MQ_TOKEN, GH_TOKEN, GITHUB_REPOSITORY, GITHUB_REF_NAME, ROLE = "
 const gha = !!process.env.GITHUB_ACTIONS;
 const run = process.env.GITHUB_RUN_ID || "vps-" + process.pid;
 const born = Date.now();
-const procs = new Map(), dying = new Map();
+const procs = new Map(), dying = new Map(), crashes = new Map();
 let sig = "";
 let lastOk = Date.now(), hopped = false, busy = false;
 
@@ -61,16 +61,23 @@ async function start(x) {
     execFileSync("unzip", ["-o", "-q", dir + ".zip", "-d", dir]);
   }
   if (!fs.existsSync(dir + "/start.sh")) return log(x.id, "No start.sh at the top of the zip");
-  const child = spawn("bash", ["start.sh"], { cwd: dir, detached: true, env: { PATH: process.env.PATH, HOME: home, PORT: String(x.port), ...x.secrets } });
+  const child = spawn("bash", ["start.sh"], { cwd: dir, detached: true, env: { PATH: process.env.PATH, HOME: home, PORT: String(x.port), QORE_RUN_NOW: String(x.run_at || ""), ...x.secrets } });
   log(x.id, "Started");
   const clean = (t) => Object.values(x.secrets).reduce((s, v) => s.split(v).join("***"), t);
   let buf = "";
-  const take = (d) => { buf = (buf + d).slice(-4000); };
+  let tail = "";
+  const take = (d) => { buf = (buf + d).slice(-4000); tail = (tail + d).slice(-2000); };
   child.stdout.on("data", take);
   child.stderr.on("data", take);
   const flush = setInterval(() => { if (buf) { log(x.id, clean(buf)); buf = ""; } }, 2000);
-  const entry = { child, version: x.version, dead: 0 };
-  child.on("exit", (code) => { clearInterval(flush); entry.dead = Date.now(); log(x.id, clean(buf) + " exited " + code); });
+  const entry = { child, version: x.version, dead: 0, wait: 60000 }, began = Date.now();
+  child.on("exit", (code) => { clearInterval(flush); entry.dead = Date.now(); log(x.id, clean(buf) + " exited " + code);
+    if (code === 0 || procs.get(x.id) !== entry) return;
+    const n = Date.now() - began < 300000 ? (crashes.get(x.id) || 0) + 1 : 1, lines = clean(tail).trim().split("\n");
+    crashes.set(x.id, n);
+    entry.wait = Math.min(60000 * 2 ** (n - 1), 900000);
+    log(x.id, "Crashed (exit " + code + "), attempt " + n + ", retrying in " + entry.wait / 60000 + " min. Last error: " + (lines.filter((l) => /error/i.test(l)).pop() || lines.pop()).slice(0, 300));
+  });
   procs.set(x.id, entry);
   if (x.web) entry.tunnel = await tunnel(x);
 }
@@ -136,11 +143,12 @@ async function tick() {
     if (gha && hopped && d.handover) await leave();
     const want = new Map((d.active ? d.projects : []).map((x) => [x.id, x]));
     for (const [id, p] of procs) {
-      const why = !d.active ? "host lease not held" : !want.has(id) ? "project no longer listed" : want.get(id).version !== p.version ? "version changed" : p.dead && Date.now() - p.dead > 60000 ? "process exited over 60 s ago" : "";
+      if (want.has(id) && want.get(id).version !== p.version) crashes.delete(id);
+      const why = !d.active ? "host lease not held" : !want.has(id) ? "project no longer listed" : want.get(id).version !== p.version ? "version changed" : p.dead && Date.now() - p.dead > p.wait ? "retrying after exit" : "";
       if (why) stop(id, why);
     }
     latest = want;
-    for (const [id, x] of want) { if (revs.has(id) && revs.get(id) !== x.rev) stop(id, "restart requested"); revs.set(id, x.rev); }
+    for (const [id, x] of want) { if (revs.has(id) && revs.get(id) !== x.rev) { crashes.delete(id); stop(id, "restart requested"); } revs.set(id, x.rev); }
     for (const x of want.values()) if (!procs.has(x.id) && !starting.has(x.id)) { starting.add(x.id); start(x).catch(() => {}).finally(() => starting.delete(x.id)); }
     if (d.shell) fast = Date.now() + 300000;
   } catch {
