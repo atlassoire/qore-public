@@ -12,9 +12,6 @@ let lastOk = Date.now(), hopped = false, busy = false;
 
 const call = (path, body) => fetch(MQ_URL + "/api/runner/" + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + MQ_TOKEN }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000) });
 const log = (project, line) => call("log", { project, line: line.slice(0, 1000) }).catch(() => {});
-const logAll = (project, text) => { for (let i = Math.max(0, text.length - 6000); i < text.length; i += 1000) log(project, text.slice(i, i + 1000)); };
-let fails = 0, notBefore = 0, lastBeat = 0;
-const backoff = () => { notBefore = Date.now() + Math.min(60000, 1000 * 2 ** Math.min(fails++, 6)) * (0.8 + Math.random() * 0.2); };
 
 const note = (level, step, line) => call("hostlog", { level, step, line }).catch(() => {});
 
@@ -81,9 +78,9 @@ async function start(x) {
   const take = (d) => { buf = (buf + d).slice(-4000); tail = (tail + d).slice(-2000); };
   child.stdout.on("data", take);
   child.stderr.on("data", take);
-  const flush = setInterval(() => { if (buf) { logAll(x.id, clean(buf)); buf = ""; } }, 30000);
+  const flush = setInterval(() => { if (buf) { log(x.id, clean(buf)); buf = ""; } }, 2000);
   const entry = { child, version: x.version, dead: 0, wait: 60000 }, began = Date.now();
-  child.on("exit", (code) => { clearInterval(flush); entry.dead = Date.now(); logAll(x.id, clean(buf) + " exited " + code);
+  child.on("exit", (code) => { clearInterval(flush); entry.dead = Date.now(); log(x.id, clean(buf) + " exited " + code);
     if (code === 0 || procs.get(x.id) !== entry) return;
     const n = Date.now() - began < 300000 ? (crashes.get(x.id) || 0) + 1 : 1, lines = clean(tail).trim().split("\n");
     crashes.set(x.id, n);
@@ -147,7 +144,6 @@ async function tick() {
   try {
     const r = await call("beat", { run, waiting: !live && !ready, stats: stats() });
     if (!r.ok) throw new Error();
-    fails = 0; notBefore = 0;
     const d = await r.json();
     lastOk = Date.now();
     if (d.stop) { if (!gha && !live && !ready) return; await note("info", "stopped", "Host is saving and shutting down"); return leave(); }
@@ -167,7 +163,6 @@ async function tick() {
     for (const x of want.values()) if (!procs.has(x.id) && !starting.has(x.id)) { starting.add(x.id); start(x).catch(() => {}).finally(() => starting.delete(x.id)); }
     if (d.shell) fast = Date.now() + 300000;
   } catch {
-    backoff();
     if (Date.now() - lastOk > 40000) [...procs.keys()].forEach((id) => stop(id, "no heartbeat for 40 s"));
   }
 }
@@ -253,15 +248,8 @@ class H(socketserver.StreamRequestHandler):
         c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+a+b"\r\n\r\n")
         with L:sh=S.get(q[1]) or S.setdefault(q[1],Shell(q[1]))
         with sh.l:
-            frame(c,sh.buf)
+            if sh.buf:frame(c,sh.buf)
             sh.cs.append(c)
-        gone=threading.Event()
-        def ping():
-            while not gone.wait(30):
-                try:
-                    with sh.l:frame(c,b"",9)
-                except OSError:break
-        threading.Thread(target=ping,daemon=True).start()
         msg=b""
         try:
             while True:
@@ -284,7 +272,6 @@ class H(socketserver.StreamRequestHandler):
                 if "x" in j:os.killpg(sh.p.pid,signal.SIGKILL)
         except (OSError,ValueError):pass
         finally:
-            gone.set()
             with sh.l:
                 if c in sh.cs:sh.cs.remove(c)
 class V(socketserver.ThreadingTCPServer):
@@ -293,19 +280,13 @@ V(("127.0.0.1",7681),H).serve_forever()
 `;
 
 const TERM_KEY = randomBytes(24).toString("hex");
-let server = null;
 async function openTerminal() {
-  if (!server || server.exitCode !== null || server.signalCode) {
-    fs.writeFileSync("/tmp/miaqore-term.py", TERM_PY);
-    server = spawn("python3", ["/tmp/miaqore-term.py"], { env: { PATH: process.env.PATH, HOME: home, TERM_KEY }, stdio: ["ignore", "inherit", "inherit"] });
-    server.on("error", () => { server = null; });
-  }
-  let dead = null;
+  fs.writeFileSync("/tmp/miaqore-term.py", TERM_PY);
+  const server = spawn("python3", ["/tmp/miaqore-term.py"], { env: { PATH: process.env.PATH, HOME: home, TERM_KEY }, stdio: ["ignore", "inherit", "inherit"] });
   let t = null, address = "", up = false, sent = false, sending = false, watch = null;
   try {
     await new Promise((ok, no) => {
-      dead = () => no(new Error("terminal server stopped"));
-      server.once("error", dead).once("exit", dead);
+      server.on("error", no).on("exit", () => no(new Error("terminal server stopped")));
       cloudflared().then(() => {
         t = spawn("./cloudflared", ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7681"]);
         t.on("error", no).on("exit", () => no(new Error("tunnel stopped")));
@@ -338,14 +319,14 @@ async function openTerminal() {
   } finally {
     publish = resend = () => {};
     clearInterval(watch);
-    server?.off("error", dead).off("exit", dead);
+    server.kill();
     t?.kill();
   }
 }
 
 function startTerminal() { openTerminal().catch((e) => { note("error", "terminal", "Terminal unavailable: " + e.message); setTimeout(startTerminal, 10000); }); }
 startTerminal();
-setInterval(() => { if (Date.now() >= notBefore && Date.now() - lastBeat >= (live || !lastBeat ? 14000 : 59000)) { lastBeat = Date.now(); beat(); } }, 1000);
+setInterval(beat, 15000);
 for (;;) {
   await beat();
   if (live) break;
@@ -361,7 +342,7 @@ beat();
 // The server holds this request open and answers as soon as something changes.
 (async () => {
   for (;;) {
-    const d = sig && live && Date.now() >= notBefore ? await call("wait?sig=" + encodeURIComponent(sig)).then((x) => { if (!x.ok) { backoff(); return null; } return x.json(); }).catch(() => { backoff(); return null; }) : null;
+    const d = sig ? await call("wait?sig=" + encodeURIComponent(sig)).then((x) => x.json()).catch(() => null) : null;
     if (d && d.changed) await beat();
     if (!d || d.changed) await new Promise((ok) => setTimeout(ok, 1000));
   }
