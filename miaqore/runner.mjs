@@ -13,6 +13,15 @@ let lastOk = Date.now(), hopped = false, busy = false;
 const call = (path, body) => fetch(MQ_URL + "/api/runner/" + path, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + MQ_TOKEN }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(20000) });
 const log = (project, line) => call("log", { project, line: line.slice(0, 1000) }).catch(() => {});
 
+const note = (level, step, line) => call("hostlog", { level, step, line }).catch(() => {});
+
+function stats() {
+  try {
+    const d = fs.statfsSync("."), mem = fs.readFileSync("/proc/meminfo", "utf8").match(/MemAvailable:\s+(\d+)/);
+    return { disk: Math.round((d.bavail * d.bsize) / 1e8) / 10, mem: Math.round(mem[1] / 1024), node: process.version, arch: process.arch };
+  } catch { return null; }
+}
+
 function stop(id, why) {
   const p = procs.get(id);
   if (!p) return;
@@ -31,7 +40,7 @@ let fetching = null;
 function cloudflared() {
   if (fs.existsSync("cloudflared")) return Promise.resolve();
   return fetching || (fetching = new Promise((ok, no) => {
-    spawn("bash", ["-c", "curl -fsSL --retry 5 -o cloudflared.part https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x cloudflared.part && mv cloudflared.part cloudflared"], { stdio: "inherit" })
+    spawn("bash", ["-c", "curl -fsSL --retry 5 -o cloudflared.part https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-" + (process.arch === "arm64" ? "arm64" : "amd64") + " && chmod +x cloudflared.part && mv cloudflared.part cloudflared"], { stdio: "inherit" })
       .on("error", no).on("exit", (code) => { fetching = null; code ? no(new Error("cloudflared download failed")) : ok(); });
   }));
 }
@@ -93,14 +102,14 @@ let ready = false, publish = () => {}, resend = () => {};
 
 async function openStore() {
   const d = await (await call("store")).json();
-  if (!d.ok) return console.log("State is NOT being saved: " + d.why);
+  if (!d.ok) return note("error", "restore", "State is NOT being saved: " + d.why);
   fs.mkdirSync(sroot + "/code", { recursive: true });
   fs.writeFileSync(sroot + "/code.tgz", Buffer.from(d.code, "base64"));
   execFileSync("tar", ["-xzf", sroot + "/code.tgz", "-C", sroot + "/code"]);
   const [owner, name] = d.repo.split("/");
   store = { PATH: process.env.PATH, HOME: process.env.HOME, GH_OWNER: owner, PRIVATE_REPO_NAME: name, SHIM_PAT: d.token, SHIM_ROOT: sroot, STORE_ROOTS: root, STORE_ENGINE: "1", STORE_SYS: "0" };
   const code = await wait(py(["restore", "--activate"]));
-  if (code !== 0) throw new Error("restore failed with code " + code);
+  if (code !== 0) { await note("error", "restore", "Restoring saved files failed with code " + code); throw new Error("restore failed"); }
   await wait(py(["takeover"]));
   saver = py(["loop"]);
 }
@@ -110,7 +119,8 @@ async function closeStore() {
   const done = wait(saver);
   saver.kill("SIGKILL");
   await done;
-  console.log("Final save exit code " + (await wait(py(["save", "--final"]))));
+  const code = await wait(py(["save", "--final"]));
+  await note(code ? "error" : "info", "save", code ? "Final save failed with code " + code : "Final save done");
 }
 
 async function leave() {
@@ -132,10 +142,11 @@ async function tick() {
   }
   if (gha && mins > 330) await leave();
   try {
-    const r = await call("beat", { run, waiting: !live && !ready });
+    const r = await call("beat", { run, waiting: !live && !ready, stats: stats() });
     if (!r.ok) throw new Error();
     const d = await r.json();
     lastOk = Date.now();
+    if (d.stop) { if (!gha && !live && !ready) return; await note("info", "stopped", "Host is saving and shutting down"); return leave(); }
     sig = d.sig || "";
     live = !!d.active;
     if (live && d.term === false) resend(); else publish();
@@ -187,6 +198,8 @@ async function command() {
 
 
 setInterval(async () => { if (running || Date.now() > fast || Date.now() - lastOk > 40000) return; running = true; await command().catch(() => {}); running = false; }, 3000);
+
+process.on("SIGTERM", () => leave());
 
 const MARK = "/tmp/miaqore-restoring";
 fs.writeFileSync(MARK, "");
@@ -311,7 +324,7 @@ async function openTerminal() {
   }
 }
 
-function startTerminal() { openTerminal().catch((e) => { console.log("Terminal unavailable: " + e.message); setTimeout(startTerminal, 10000); }); }
+function startTerminal() { openTerminal().catch((e) => { note("error", "terminal", "Terminal unavailable: " + e.message); setTimeout(startTerminal, 10000); }); }
 startTerminal();
 setInterval(beat, 15000);
 for (;;) {
@@ -319,9 +332,11 @@ for (;;) {
   if (live) break;
   await new Promise((ok) => setTimeout(ok, 2000));
 }
+await note("info", "restore", "Restoring saved files");
 await openStore();
 fs.rmSync(MARK, { force: true });
 ready = true;
+note("info", "online", "Host is ready");
 beat();
 
 // The server holds this request open and answers as soon as something changes.
